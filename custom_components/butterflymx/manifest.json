@@ -16,7 +16,7 @@
     "iot_class": "cloud_polling",
     "issue_tracker": "https://github.com/Jxck-S/butterflymx-home-assistant/issues",
     "requirements": [
-        "butterflymx-client @ git+https://github.com/Jxck-S/butterflymx-client.git@97f7dce40328204eb7716c3ed9195db6fd6e1a9b"
+        "butterflymx-client@git+https://github.com/Jxck-S/butterflymx-client.git@97f7dce40328204eb7716c3ed9195db6fd6e1a9b"
     ],
     "version": "2.4.1"
 }
