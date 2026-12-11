@@ -382,7 +382,7 @@ def test_strings_and_manifest_describe_verification():
     assert manifest["version"] == "2.4.1"
     assert manifest["config_flow"] is True
     requirement = manifest["requirements"][0]
-    prefix = "butterflymx-client @ git+https://github.com/tanvach/butterflymx-client.git@"
+    prefix = "butterflymx-client @ git+https://github.com/Jxck-S/butterflymx-client.git@"
     assert requirement.startswith(prefix)
     sha = requirement.removeprefix(prefix)
     assert len(sha) == 40 and sha.isalnum()
