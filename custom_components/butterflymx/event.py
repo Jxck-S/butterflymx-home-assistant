@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -28,13 +29,16 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, SIGNAL_WEBHOOK_CALL
+from .const import DOMAIN, SIGNAL_WEBHOOK_CALL, SIGNAL_WEBHOOK_DOOR_RELEASE
 from .coordinator import ButterflyMXConfigEntry
 from .entity import ButterflyMXEntity
 
 _LOGGER = logging.getLogger(__name__)
 
 EVENT_RING = "ring"
+EVENT_RELEASE = "release"
+# Door-release ids recently fired, per entity, so a retried delivery fires once.
+RECENT_RELEASES = 50
 # After a long outage, announce at most this many of the newest calls.
 MAX_EVENTS_PER_UPDATE = 5
 # Someone at the door is not news after this long. The window is wider than
@@ -54,9 +58,10 @@ async def async_setup_entry(
     entry: ButterflyMXConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up an intercom call event entity for each tenant."""
+    """Set up an intercom call event entity and a door release event entity for each tenant."""
     coordinator = entry.runtime_data
     async_add_entities(IntercomCallEvent(coordinator, tenant) for tenant in coordinator.tenants)
+    async_add_entities(DoorReleaseEvent(coordinator, tenant) for tenant in coordinator.tenants)
 
 
 async def async_remove_seen_calls(hass: HomeAssistant, entry_id: str) -> None:
@@ -322,6 +327,60 @@ class IntercomCallEvent(ButterflyMXEntity, EventEntity):
         attributes = {key: call.get(key) for key in _ATTRS}
         attributes["call_id"] = call_id
         return _Incoming(call_key(call_id), call.get("logged_at"), attributes)
+
+
+class DoorReleaseEvent(ButterflyMXEntity, EventEntity):
+    """Fires `release` when a door is unlocked for the tenant, by app, PIN or QR code.
+
+    Only the tenant webhook reports these, so like instant call alerts this needs
+    Home Assistant Cloud. ButterflyMX has no event for a call being answered or
+    ended; opening the door from a call is reported as a door release, which makes
+    this the earliest sign that someone let the visitor in.
+    """
+
+    _attr_event_types = [EVENT_RELEASE]
+    _attr_translation_key = "door_release"
+    _attr_icon = "mdi:door-open"
+
+    def __init__(self, coordinator, tenant) -> None:
+        super().__init__(coordinator, tenant)
+        self._attr_name = "Door Release"
+        self._attr_unique_id = f"butterflymx_door_release_{tenant.id}"
+        self._recent: deque[str] = deque(maxlen=RECENT_RELEASES)
+
+    @property
+    def available(self) -> bool:
+        """Webhook only: a failed poll says nothing about it (see IntercomCallEvent.available)."""
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        signal = SIGNAL_WEBHOOK_DOOR_RELEASE.format(
+            entry_id=self.coordinator.config_entry.entry_id, tenant_id=self._tenant.id
+        )
+        self.async_on_remove(async_dispatcher_connect(self.hass, signal, self._handle_release))
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """The poll doesn't report door releases, so there is nothing to write."""
+
+    @callback
+    def _handle_release(self, release: dict[str, str | None]) -> None:
+        key = release.get("release_id")
+        if key and key in self._recent:
+            return  # ButterflyMX retries deliveries
+        if not _is_fresh(release.get("logged_at"), webhook=True):
+            _LOGGER.debug(
+                "Not firing for door release %s; logged_at %s is outside %s",
+                key,
+                release.get("logged_at"),
+                CALL_FRESHNESS,
+            )
+            return
+        if key:
+            self._recent.append(key)
+        self._trigger_event(EVENT_RELEASE, dict(release))
+        self.async_write_ha_state()
 
 
 def call_key(call_id: str) -> str:

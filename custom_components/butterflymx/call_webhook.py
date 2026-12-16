@@ -1,8 +1,11 @@
-"""Instant call alerts: a ButterflyMX tenant webhook delivered through a Nabu Casa cloudhook.
+"""Instant call and door-release alerts: a ButterflyMX tenant webhook delivered through a Nabu Casa cloudhook.
 
 ButterflyMX offers no push feed to a resident app token. What it does offer is
-a webhook integration on the tenant (`call` / `create`) that POSTs as soon as
-someone buzzes. Home Assistant needs a public HTTPS address for that; this
+a webhook integration on the tenant that POSTs as soon as someone buzzes
+(`call` / `create`) and as soon as a door is unlocked by app, PIN or QR code
+(`door_release` / `create`). ButterflyMX has no event for a call being
+answered or ended, so a door release is the earliest sign that someone let
+the visitor in. Home Assistant needs a public HTTPS address for that; this
 uses the Home Assistant Cloud cloudhook, so nothing is exposed but one random
 webhook URL. Without a logged-in Home Assistant Cloud, nothing here runs and
 the 30-second poll stays the only source of new calls.
@@ -14,6 +17,7 @@ random secret in a custom header, and every request without it gets a 401.
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import secrets
 from typing import Any
@@ -25,17 +29,19 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
+    CONF_BMX_EVENTS,
     CONF_BMX_INTEGRATIONS,
     CONF_WEBHOOK_ID,
     CONF_WEBHOOK_SECRET,
     CONF_WEBHOOK_URL,
     DOMAIN,
     SIGNAL_WEBHOOK_CALL,
+    SIGNAL_WEBHOOK_DOOR_RELEASE,
     WEBHOOK_SECRET_HEADER,
     WEBHOOK_TENANT_PARAM,
 )
 from .coordinator import ButterflyMXConfigEntry, ButterflyMXCoordinator
-from .integrations_api import TenantWebhooks, tenant_number
+from .integrations_api import TenantWebhooks, binding_names, tenant_number
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,16 +117,21 @@ async def async_setup_call_webhook(
 async def async_link_tenants(
     hass: HomeAssistant, entry: ButterflyMXConfigEntry, coordinator: ButterflyMXCoordinator
 ) -> None:
-    """Get the cloudhook URL and make sure each tenant has exactly our call webhook."""
+    """Get the cloudhook URL and make sure each tenant has exactly our webhook, delivering every event we use."""
     base = await _cloud().async_get_or_create_cloudhook(hass, entry.data[CONF_WEBHOOK_ID])
     api = TenantWebhooks(coordinator.client, async_get_clientsession(hass))
     linked = dict(entry.data.get(CONF_BMX_INTEGRATIONS) or {})
+    events = dict(entry.data.get(CONF_BMX_EVENTS) or {})
+    wanted = binding_names()
     for tenant in coordinator.tenants:
+        # A webhook recorded with fewer events (calls only, from an earlier version) gets replaced
+        current = linked.get(tenant.id) if events.get(tenant.id) == wanted else None
         linked[tenant.id] = await api.ensure_call_webhook(
-            tenant.id, tenant_url(base, tenant.id), entry.data[CONF_WEBHOOK_SECRET]
+            tenant.id, tenant_url(base, tenant.id), entry.data[CONF_WEBHOOK_SECRET], current=current
         )
+        events[tenant.id] = wanted
     hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_WEBHOOK_URL: base, CONF_BMX_INTEGRATIONS: linked}
+        entry, data={**entry.data, CONF_WEBHOOK_URL: base, CONF_BMX_INTEGRATIONS: linked, CONF_BMX_EVENTS: events}
     )
     _LOGGER.info("ButterflyMX call webhook active for %d tenant(s)", len(linked))
 
@@ -151,13 +162,79 @@ async def async_remove_call_webhook(hass: HomeAssistant, entry: ButterflyMXConfi
             _LOGGER.debug("No cloudhook to delete for %s", webhook_id, exc_info=True)
 
 
+# Fields only a door release carries, and the names a door release goes by. A delivery
+# with any of them is a door release wherever they sit in it, and never a call: the
+# call parsing below accepts nearly anything with an id.
+RELEASE_FIELDS = (
+    "release_method",  # the live deliveries: a flat record with these two, not the documented envelope
+    "door_release_type",
+    "release_status",  # the documented example
+    "entry_method",
+    "releaseMethod",
+    "doorReleaseType",
+    "releaseStatus",
+    "entryMethod",
+)
+RELEASE_LABELS = ("door_release", "door_releases", "doorRelease", "DoorRelease")
+_LABEL_KEYS = ("resource_type", "resourceType", "type")
+# A call has to say so: a "call" label, or a field only a call has. An id alone isn't enough,
+# since the same webhook also delivers door releases (each one used to ring as a call).
+CALL_LABELS = ("call", "calls", "Call")
+CALL_FIELDS = ("guid", "notification_type", "panel_name", "source_name", "device_name", "notificationType", "panelName")
+# Values worth showing when logging a delivery's shape; everything else becomes its type.
+_SHAPE_VALUES = ("resource_type", "resourceType", "type", "action")
+
+
+def _dicts(value: Any, depth: int = 3) -> Any:
+    """`value` and the dicts nested in it (in lists too), outermost first, up to `depth` levels."""
+    if isinstance(value, list):
+        for item in value:
+            yield from _dicts(item, depth)
+        return
+    if not isinstance(value, dict):
+        return
+    yield value
+    if depth:
+        for child in value.values():
+            yield from _dicts(child, depth - 1)
+
+
+def _release_part(body: Any) -> dict[str, Any] | None:
+    """The part of a delivery that holds a door release, wherever it is; None if it isn't one."""
+    labelled = None
+    for part in _dicts(body):
+        if any(key in part for key in RELEASE_FIELDS):
+            return part
+        if labelled is None and any(part.get(key) in RELEASE_LABELS for key in _LABEL_KEYS):
+            inner = next((part[k] for k in ("data", "attributes") if isinstance(part.get(k), dict)), None)
+            labelled = inner if inner is not None else part
+    if labelled is None and isinstance(body, dict):
+        labelled = next((body[k] for k in RELEASE_LABELS if isinstance(body.get(k), dict)), None)
+    return labelled
+
+
+def delivery_shape(body: Any, depth: int = 4) -> Any:
+    """A delivery with its values replaced by their types (except event names), safe to log."""
+    if isinstance(body, dict):
+        if depth == 0:
+            return "{...}"
+        return {
+            key: value if key in _SHAPE_VALUES and isinstance(value, str) else delivery_shape(value, depth - 1)
+            for key, value in body.items()
+        }
+    if isinstance(body, list):
+        return [delivery_shape(body[0], depth - 1)] if body else []
+    return type(body).__name__
+
+
 def extract_call(body: Any) -> dict[str, str | None] | None:
     """Pull call details out of a delivery. Returns None for non-call events.
 
     Documented envelope: {"event": {"resource_type": "call", "action": "create", "data": {...}}}.
     Older deliveries put the call at the top level or under "call"; those are accepted too.
+    A delivery has to be labelled a call or carry a call-only field; a door release is never a call.
     """
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) or _release_part(body) is not None:
         return None
     event = body["event"] if isinstance(body.get("event"), dict) else body
     if event.get("resource_type") not in (None, "call"):
@@ -171,6 +248,9 @@ def extract_call(body: Any) -> dict[str, str | None] | None:
     call_id, guid = data.get("id"), data.get("guid")
     if call_id is None and guid is None:
         return None
+    labelled = any(part.get(key) in CALL_LABELS for part in (body, event) for key in _LABEL_KEYS)
+    if not labelled and not any(key in data for key in CALL_FIELDS):
+        return None
 
     def upper(value: Any) -> str | None:
         return str(value).upper() if value else None
@@ -183,6 +263,40 @@ def extract_call(body: Any) -> dict[str, str | None] | None:
         "device": data.get("panel_name") or data.get("source_name") or data.get("device_name"),
         "logged_at": data.get("logged_at") or data.get("created_at"),
         "image_url": data.get("image_url") or data.get("medium_url") or data.get("thumb_url"),
+    }
+
+
+def extract_door_release(body: Any) -> dict[str, str | None] | None:
+    """Pull door-release details out of a delivery. Returns None for anything else.
+
+    Live deliveries are a flat record: {"id", "logged_at", "release_method", "door_release_type",
+    "access_point_id", "panel_id", "call_guid", "name", "image_url", ...}; `call_guid` is set when
+    the door was opened from a call. The documented envelope is different:
+    {"event": {"resource_type": "door_release", "action": "create", "data": {"id", "logged_at",
+    "access_point", "entry_method", "release_status", "name", "image_url"}}}. Both are read, as
+    are the fields under another key or in camelCase.
+    """
+    data = _release_part(body)
+    if data is None:
+        return None
+
+    def text(*keys: str) -> str | None:
+        for key in keys:
+            value = data.get(key)
+            if value not in (None, "") and not isinstance(value, (dict, list)):
+                return str(value)
+        return None
+
+    return {
+        "release_id": text("id", "release_id", "releaseId"),
+        "logged_at": text("logged_at", "created_at", "loggedAt", "createdAt"),
+        "access_point": text("access_point", "access_point_id", "access_point_name", "accessPoint", "accessPointId"),
+        "entry_method": text("release_method", "entry_method", "releaseMethod", "entryMethod"),
+        "release_status": text("release_status", "releaseStatus"),
+        "release_type": text("door_release_type", "doorReleaseType"),
+        "call_guid": text("call_guid", "callGuid"),
+        "name": text("name"),
+        "image_url": text("image_url", "imageUrl"),
     }
 
 
@@ -206,9 +320,29 @@ def _make_handler(entry: ButterflyMXConfigEntry, coordinator: ButterflyMXCoordin
             body = await request.json()
         except ValueError:
             body = None
-        call = extract_call(body)
+        _LOGGER.debug("ButterflyMX delivery: %s", json.dumps(delivery_shape(body)))
+        release = extract_door_release(body)
+        if release is not None:
+            _LOGGER.debug(
+                "ButterflyMX door release %s at access point %s (%s, %s)",
+                release["release_id"],
+                release["access_point"],
+                release["entry_method"],
+                release["release_status"],
+            )
+            async_dispatcher_send(
+                hass, SIGNAL_WEBHOOK_DOOR_RELEASE.format(entry_id=entry.entry_id, tenant_id=tenant.id), release
+            )
+        call = extract_call(body) if release is None else None
         if call is not None:
             async_dispatcher_send(hass, SIGNAL_WEBHOOK_CALL.format(entry_id=entry.entry_id, tenant_id=tenant.id), call)
+        elif release is None:
+            # Not rung: if it was a call after all, the refresh below finds it
+            _LOGGER.warning(
+                "ButterflyMX sent a webhook delivery that is neither a call nor a door release; "
+                "please report its shape: %s",
+                json.dumps(delivery_shape(body)),
+            )
         # Fetch full details (image, door name) now rather than at the next poll
         entry.async_create_background_task(hass, coordinator.async_request_refresh(), "butterflymx_refresh")
         return Response(status=200)
