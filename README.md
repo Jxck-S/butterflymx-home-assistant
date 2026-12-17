@@ -43,16 +43,18 @@ Each ButterflyMX unit (tenant) shows up as a device with these entities:
     *   **Last Message Time / Last Call Time / Last Access Time**: When the latest event actually happened, according to ButterflyMX. Shown as "5 minutes ago" and usable in automations.
 *   **Images**: Snapshots from the latest call, message and door release. Each image's time is when the event happened, not when Home Assistant fetched it.
 *   **Intercom Call** (event, doorbell): Fires a `ring` event once for each new intercom call, with `call_id`, `status`, `type`, `device`, `logged_at` and `image_url`. Use it to trigger a phone notification. Each call rings at most once, including after a restart or a failed poll. A call older than 3 minutes — already in the history on first install, or found only after a long outage — does not ring. A failed poll leaves this entity as it is, so the previous ring does not come back looking like a new one; the sensors and locks still show unavailable. Two new calls between refreshes fire two events.
+*   **Door Release** (event): Fires a `release` event when a door is unlocked for your unit by app, PIN or QR code, with `release_id`, `logged_at`, `access_point`, `entry_method` (how it was opened, such as the app), `release_type`, `call_guid` (set when it was opened from a call), `name` and `image_url`. Needs Home Assistant Cloud (see below): ButterflyMX reports door releases only through its webhook. ButterflyMX has no event for a call being answered or ended, but opening the door from a call is a door release, so this is the earliest sign that someone let a visitor in. Use it, for example, to stop a doorbell chime.
 
 Data is refreshed every 30 seconds, with a single request per unit (ButterflyMX allows 350 requests a minute). A new call can take up to about 30 seconds to show up: ButterflyMX doesn't offer resident accounts a live feed of new calls, only push notifications to its own app.
 
 ### Instant call alerts (Home Assistant Cloud)
 
-If Home Assistant Cloud (Nabu Casa) is logged in, the integration also sets up a ButterflyMX webhook so the **Intercom Call** event fires within seconds of a buzz:
+If Home Assistant Cloud (Nabu Casa) is logged in, the integration also sets up a ButterflyMX webhook so the **Intercom Call** event fires within seconds of a buzz, and **Door Release** fires within seconds of a door being unlocked:
 
 1. It registers a Home Assistant webhook with a random ID and gets a `hooks.nabu.casa` cloudhook URL for it.
-2. It creates one ButterflyMX tenant integration (`POST /v4/tenants/{tenant}/integrations`, binding `call` / `create`) that posts to that URL. If one already points there, it is reused.
+2. It creates one ButterflyMX tenant integration (`POST /v4/tenants/{tenant}/integrations`, binding `call` / `create` and `door_release` / `create`) that posts to that URL. It is reused after that. ButterflyMX's list doesn't say what an integration is bound to, so a webhook to that URL from an earlier version (calls only) is replaced once: the new one is created first, then the old one is deleted.
 3. ButterflyMX doesn't sign deliveries, so the integration carries a random secret in an `X-Webhook-Secret` header. Requests without it are rejected with 401.
+4. A delivery rings only if it is labelled a call or carries a call-only field (`notification_type`, `panel_name`, …), and anything with door-release fields is a door release. ButterflyMX's real door-release deliveries don't match its documented layout, so this doesn't depend on it. Anything else is logged as a warning with its shape (field names and types, no values), and the 30-second refresh still finds a call it missed.
 
 The 30-second refresh keeps running as a fallback, and each call fires only once whichever way it arrives. Deleting the integration from Home Assistant deletes the ButterflyMX webhook and the cloudhook. Without Home Assistant Cloud nothing changes: calls are found by the 30-second refresh.
 

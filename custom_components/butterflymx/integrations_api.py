@@ -6,8 +6,8 @@ These are the only calls in this integration that change the ButterflyMX
 account, and they only touch webhook integrations on the resident's own tenant:
 
 - GET    /v4/tenants/{tenant}/integrations        (list)
-- POST   /v4/tenants/{tenant}/integrations        (create one call/create webhook)
-- DELETE /v4/tenants/{tenant}/integrations/{id}   (remove it again)
+- POST   /v4/tenants/{tenant}/integrations        (create one webhook for new calls and door releases)
+- DELETE /v4/tenants/{tenant}/integrations/{id}   (remove it again, or an older one it replaces)
 
 They use the same API token as the GraphQL requests.
 """
@@ -38,15 +38,28 @@ def tenant_number(tenant_id: str) -> str:
     return match.group(1)
 
 
+# What the tenant webhook delivers: each new call, and each door release (unlock by
+# app, PIN or QR code) involving the tenant. These are the only two events ButterflyMX offers.
+WEBHOOK_BINDINGS = [
+    {"resource_type": "call", "actions": ["create"]},
+    {"resource_type": "door_release", "actions": ["create"]},
+]
+
+
+def binding_names(bindings: list[dict[str, Any]] = WEBHOOK_BINDINGS) -> list[str]:
+    """['call/create', 'door_release/create']: how the config entry records what a webhook delivers."""
+    return sorted(f"{b['resource_type']}/{action}" for b in bindings for action in b["actions"])
+
+
 def call_webhook_payload(url: str, secret: str) -> dict[str, Any]:
-    """Body for a tenant integration that POSTs each new call to `url` with the secret header."""
+    """Body for a tenant integration that POSTs each new call and door release to `url` with the secret header."""
     return {
         "data": {
             "type": "integrations",
             "attributes": {
                 "integrator": "webhook",
                 "configuration": {"url": url, "method": "post", "headers": {WEBHOOK_SECRET_HEADER: secret}},
-                "bindings": [{"resource_type": "call", "actions": ["create"]}],
+                "bindings": WEBHOOK_BINDINGS,
             },
         }
     }
@@ -107,20 +120,42 @@ class TenantWebhooks:
         items = (data or {}).get("data") or []
         return [i for i in items if isinstance(i, dict)]
 
-    async def ensure_call_webhook(self, tenant_id: str, url: str, secret: str) -> str:
-        """Return the id of the call webhook pointing at `url`, creating it only if none exists."""
-        for item in await self.list(tenant_id):
-            if _url_of(item) == url and item.get("id") is not None:
-                _LOGGER.debug("Reusing ButterflyMX integration %s for tenant %s", item["id"], tenant_id)
-                return str(item["id"])
-        created = await self._request(
-            "POST", f"/tenants/{tenant_number(tenant_id)}/integrations", call_webhook_payload(url, secret)
-        )
-        integration_id = ((created or {}).get("data") or {}).get("id")
-        if integration_id is None:
-            raise ButterflyMXApiError("Created a webhook integration but the response had no id")
-        _LOGGER.info("Created ButterflyMX call webhook %s for tenant %s", integration_id, tenant_id)
-        return str(integration_id)
+    async def ensure_call_webhook(self, tenant_id: str, url: str, secret: str, *, current: str | None = None) -> str:
+        """Return the id of the webhook pointing at `url` that delivers WEBHOOK_BINDINGS.
+
+        `current` is the id the config entry recorded as already delivering them. ButterflyMX's
+        list doesn't say what an integration is bound to, so any other webhook to `url` (one made
+        by an earlier version for calls only, say) is replaced: a new one is created first, then
+        the others are deleted, so no call is missed in between.
+        """
+        ours = [
+            str(item["id"])
+            for item in await self.list(tenant_id)
+            if _url_of(item) == url and item.get("id") is not None
+        ]
+        if current is not None and current in ours:
+            _LOGGER.debug("Reusing ButterflyMX integration %s for tenant %s", current, tenant_id)
+            keep = current
+        else:
+            created = await self._request(
+                "POST", f"/tenants/{tenant_number(tenant_id)}/integrations", call_webhook_payload(url, secret)
+            )
+            integration_id = ((created or {}).get("data") or {}).get("id")
+            if integration_id is None:
+                raise ButterflyMXApiError("Created a webhook integration but the response had no id")
+            keep = str(integration_id)
+            _LOGGER.info("Created ButterflyMX webhook %s (calls and door releases) for tenant %s", keep, tenant_id)
+        for old in ours:
+            if old == keep:
+                continue
+            try:
+                await self.delete(tenant_id, old)
+                _LOGGER.info("Deleted older ButterflyMX webhook %s for tenant %s", old, tenant_id)
+            except Exception:  # noqa: BLE001 - the new one works; a leftover only duplicates calls, which dedupe
+                _LOGGER.warning(
+                    "Couldn't delete older ButterflyMX webhook %s for tenant %s", old, tenant_id, exc_info=True
+                )
+        return keep
 
     async def delete(self, tenant_id: str, integration_id: str) -> None:
         """Delete one integration. Already gone counts as done."""

@@ -47,6 +47,16 @@
             }
           }
         }
+      },
+      "door_release": {
+        "name": "Door release",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "release": "Door released"
+            }
+          }
+        }
       }
     }
   }
