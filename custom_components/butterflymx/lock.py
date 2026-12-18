@@ -9,6 +9,7 @@ from butterflymx import ButterflyMXAuthError, ButterflyMXError, Door
 from homeassistant.components.lock import LockEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
@@ -29,11 +30,42 @@ async def async_setup_entry(
 ) -> None:
     """Set up a lock entity for each door."""
     coordinator = entry.runtime_data
+    await _migrate_legacy_unique_ids(hass, entry, coordinator)
     async_add_entities(
         ButterflyMXDoor(coordinator, tenant, door)
         for tenant in coordinator.tenants
         for door in coordinator.data[tenant.id].doors
     )
+
+
+async def _migrate_legacy_unique_ids(hass: HomeAssistant, entry: ButterflyMXConfigEntry, coordinator) -> None:
+    """Re-key lock entities from `butterflymx_door_<door>` to `butterflymx_door_<tenant>_<door>`.
+
+    The old ID wasn't scoped, so two accounts or units that can open the same door collided and
+    only the first one got a lock. The registry entry is updated in place, so entity IDs,
+    history and dashboards are kept.
+    """
+    legacy_prefix = "butterflymx_door_"
+    tenant_by_door: dict[str, str] = {}
+    for tenant in coordinator.tenants:
+        for door in coordinator.data[tenant.id].doors:
+            tenant_by_door.setdefault(door.id, tenant.id)
+
+    @callback
+    def _migrate(entity_entry: er.RegistryEntry) -> dict[str, str] | None:
+        if entity_entry.domain != "lock" or not entity_entry.unique_id.startswith(legacy_prefix):
+            return None
+        door_id = entity_entry.unique_id.removeprefix(legacy_prefix)
+        tenant_id = tenant_by_door.get(door_id)
+        if tenant_id is None:
+            return None
+        return {"new_unique_id": _door_unique_id(tenant_id, door_id)}
+
+    await er.async_migrate_entries(hass, entry.entry_id, _migrate)
+
+
+def _door_unique_id(tenant_id: str, door_id: str) -> str:
+    return f"butterflymx_door_{tenant_id}_{door_id}"
 
 
 class ButterflyMXDoor(ButterflyMXEntity, LockEntity):
@@ -43,7 +75,7 @@ class ButterflyMXDoor(ButterflyMXEntity, LockEntity):
         super().__init__(coordinator, tenant)
         self._door = door
         self._attr_name = door.name
-        self._attr_unique_id = f"butterflymx_door_{door.id}"
+        self._attr_unique_id = _door_unique_id(tenant.id, door.id)
         self._attr_is_locked = True
         self._last_unlock = 0.0
         self._cancel_relock = None
